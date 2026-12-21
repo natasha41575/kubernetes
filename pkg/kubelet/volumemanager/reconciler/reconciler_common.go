@@ -26,6 +26,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
@@ -202,8 +203,12 @@ type reconciler struct {
 	skippedDuringReconstruction   map[v1.UniqueVolumeName]*globalVolumeInfo
 	kubeletPodsDir                string
 	actuatedState                 state.State
-	podGetter                     PodGetter
-	podStateProvider              PodStateProvider
+	// nextActuatedFlushRetry and actuatedFlushBackoff rate-limit retrying failed
+	// actuated_pods_state checkpoint flushes on subsequent reconcile ticks.
+	nextActuatedFlushRetry time.Time
+	actuatedFlushBackoff   time.Duration
+	podGetter              PodGetter
+	podStateProvider       PodStateProvider
 	// lock protects timeOfLastSync for updating and checking
 	timeOfLastSyncLock              sync.Mutex
 	timeOfLastSync                  time.Time
@@ -235,6 +240,7 @@ func (rc *reconciler) unmountVolumes(logger klog.Logger) {
 	// them from actuatedState once absent from desired and actual state and no longer mounted by
 	// any actuated container.
 	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) && rc.actuatedState != nil {
+		dirtyPods := sets.New[types.UID]()
 		for _, uid := range rc.actuatedState.GetPodUIDs() {
 			actuatedPod, ok := rc.actuatedState.GetPodReadOnly(uid)
 			if !ok || actuatedPod == nil {
@@ -261,11 +267,63 @@ func (rc *reconciler) unmountVolumes(logger klog.Logger) {
 						logger.Error(err, "Failed to remove unmounted volume from actuated state", "podUID", uid, "volumeName", vol.Name)
 					} else {
 						logger.Info("Removed unmounted volume from actuated state", "podUID", uid, "volumeName", vol.Name)
+						dirtyPods.Insert(uid)
 					}
 				}
 			}
 		}
+		rc.flushActuatedStateForPods(logger, dirtyPods)
 	}
+}
+
+const (
+	actuatedFlushInitialBackoff = 5 * time.Second
+	actuatedFlushMaxBackoff     = 30 * time.Second
+)
+
+func (rc *reconciler) recordActuatedFlushFailure() {
+	if rc.actuatedFlushBackoff == 0 {
+		rc.actuatedFlushBackoff = actuatedFlushInitialBackoff
+	} else {
+		rc.actuatedFlushBackoff = min(rc.actuatedFlushBackoff*2, actuatedFlushMaxBackoff)
+	}
+	rc.nextActuatedFlushRetry = time.Now().Add(rc.actuatedFlushBackoff)
+}
+
+func (rc *reconciler) resetActuatedFlushBackoff() {
+	rc.actuatedFlushBackoff = 0
+	rc.nextActuatedFlushRetry = time.Time{}
+}
+
+func (rc *reconciler) flushActuatedStateForPods(logger klog.Logger, podUIDs sets.Set[types.UID]) {
+	if rc.actuatedState == nil || len(podUIDs) == 0 {
+		return
+	}
+	for _, podUID := range sets.List(podUIDs) {
+		if err := rc.actuatedState.FlushPod(logger, podUID); err != nil {
+			logger.Error(err, "Failed to flush actuated pod state checkpoint", "podUID", podUID)
+			rc.recordActuatedFlushFailure()
+			// All pods share a single checkpoint file; stop on the first failure and let
+			// reconcile retry with backoff via FlushFailed.
+			return
+		}
+	}
+	rc.resetActuatedFlushBackoff()
+}
+
+func (rc *reconciler) retryFailedActuatedFlush(logger klog.Logger) {
+	if rc.actuatedState == nil {
+		return
+	}
+	if !rc.nextActuatedFlushRetry.IsZero() && time.Now().Before(rc.nextActuatedFlushRetry) {
+		return
+	}
+	if err := rc.actuatedState.FlushFailed(logger); err != nil {
+		logger.Error(err, "Failed to retry actuated pod state checkpoint flush")
+		rc.recordActuatedFlushFailure()
+		return
+	}
+	rc.resetActuatedFlushBackoff()
 }
 
 func isVolumeMountedInActuatedPod(actuatedPod *v1.Pod, volumeName string) bool {

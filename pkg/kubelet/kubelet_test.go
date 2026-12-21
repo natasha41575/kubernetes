@@ -33,6 +33,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,6 +82,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	cadvisortest "k8s.io/kubernetes/pkg/kubelet/cadvisor/testing"
+	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/kubernetes/pkg/kubelet/clustertrustbundle"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
@@ -8195,4 +8198,154 @@ func TestSyncLoopIteration_VolumePodSync(t *testing.T) {
 	ok := kl.syncLoopIteration(tCtx, make(chan kubetypes.PodUpdate), kl, make(chan time.Time), make(chan time.Time), make(chan *pleg.PodLifecycleEvent))
 	require.True(t, ok)
 	testKubelet.fakeRuntime.AssertStartedPods([]string{string(pod.UID)})
+}
+
+type diskLayerCheckpointManager struct {
+	checkpointmanager.CheckpointManager
+	mu          sync.Mutex
+	writeErr    error
+	createCount atomic.Int32
+}
+
+func (d *diskLayerCheckpointManager) CreateCheckpoint(key string, cp checkpointmanager.Checkpoint) error {
+	d.createCount.Add(1)
+	d.mu.Lock()
+	err := d.writeErr
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return d.CheckpointManager.CreateCheckpoint(key, cp)
+}
+
+func (d *diskLayerCheckpointManager) setWriteErr(err error) {
+	d.mu.Lock()
+	d.writeErr = err
+	d.mu.Unlock()
+}
+
+func TestSyncPod_ActuatedStateFlushIsolationAndErrors(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	logger := klog.FromContext(tCtx)
+	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+	defer testKubelet.Cleanup()
+	kl := testKubelet.kubelet
+
+	stateDir := t.TempDir()
+	baseMgr, err := checkpointmanager.NewCheckpointManager(stateDir)
+	require.NoError(t, err)
+	diskMgr := &diskLayerCheckpointManager{CheckpointManager: baseMgr}
+	actuatedState, err := state.NewActuatedStateCheckpointWithManager(logger, diskMgr, "actuated_pods_state", kuberuntime.KeepOnlyResourceValues)
+	require.NoError(t, err)
+	kl.actuatedState = actuatedState
+
+	podA := podWithUIDNameNsSpec("pod-a-uid", "pod-a", "default", v1.PodSpec{
+		Containers: []v1.Container{{Name: "c1", Image: "busybox"}},
+	})
+	podB := podWithUIDNameNsSpec("pod-b-uid", "pod-b", "default", v1.PodSpec{
+		Containers: []v1.Container{{Name: "c1", Image: "busybox"}},
+	})
+	kl.podManager.SetPods([]*v1.Pod{podA, podB})
+
+	// Dirty podA and inject a disk-layer CreateCheckpoint failure that fails ANY pod attempting a write.
+	require.NoError(t, kl.actuatedState.SetPod(logger, podA))
+	writeErr := errors.New("simulated disk-layer checkpoint failure")
+	diskMgr.setWriteErr(writeErr)
+
+	// Unrelated clean podB SyncPod must succeed with 0 checkpoint writes despite disk failures and dirty podA.
+	isTerminal, _, syncErr := kl.SyncPod(tCtx, kubetypes.SyncPodUpdate, podB, nil, &kubecontainer.PodStatus{ID: podB.UID, Name: podB.Name, Namespace: podB.Namespace}, 0)
+	require.NoError(t, syncErr)
+	assert.False(t, isTerminal)
+	assert.Equal(t, int32(0), diskMgr.createCount.Load(), "clean podB must not attempt a checkpoint write when podA is dirty")
+
+	// SyncPod for dirty podA must attempt a write and return the disk-layer error.
+	isTerminal, _, syncErr = kl.SyncPod(tCtx, kubetypes.SyncPodUpdate, podA, nil, &kubecontainer.PodStatus{ID: podA.UID, Name: podA.Name, Namespace: podA.Namespace}, 0)
+	require.ErrorIs(t, syncErr, writeErr)
+	assert.False(t, isTerminal)
+	assert.Equal(t, int32(1), diskMgr.createCount.Load())
+
+	// Terminal podA SyncPod still attempts FlushPod (logging the disk-layer error) without turning a terminal pod into a non-terminal error.
+	terminalStatus := &kubecontainer.PodStatus{
+		ID:        podA.UID,
+		Name:      podA.Name,
+		Namespace: podA.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{
+			{
+				ID:       kubecontainer.ContainerID{Type: "test", ID: "c1-id"},
+				Name:     "c1",
+				State:    kubecontainer.ContainerStateExited,
+				ExitCode: 0,
+			},
+		},
+	}
+	podA.Spec.RestartPolicy = v1.RestartPolicyNever
+	writesBefore := diskMgr.createCount.Load()
+	isTerminal, _, syncErr = kl.SyncPod(tCtx, kubetypes.SyncPodUpdate, podA, nil, terminalStatus, 0)
+	require.NoError(t, syncErr)
+	assert.True(t, isTerminal)
+	assert.Equal(t, writesBefore+1, diskMgr.createCount.Load())
+}
+
+func TestSyncTerminatedPod_BatchesVolumeRemovalAndRetriesFailedFlush(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	logger := klog.FromContext(tCtx)
+	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+	defer testKubelet.Cleanup()
+	kl := testKubelet.kubelet
+
+	stateDir := t.TempDir()
+	baseMgr, err := checkpointmanager.NewCheckpointManager(stateDir)
+	require.NoError(t, err)
+	diskMgr := &diskLayerCheckpointManager{CheckpointManager: baseMgr}
+	actuatedState, err := state.NewActuatedStateCheckpointWithManager(logger, diskMgr, "actuated_pods_state", kuberuntime.KeepOnlyResourceValues)
+	require.NoError(t, err)
+	kl.actuatedState = actuatedState
+
+	pod := podWithUIDNameNsSpec("pod-term-batch", "pod-term-batch", "default", v1.PodSpec{
+		RestartPolicy: v1.RestartPolicyNever,
+		Containers:    []v1.Container{{Name: "c1", Image: "busybox"}},
+		Volumes: []v1.Volume{
+			{Name: "vol-1", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
+			{Name: "vol-2", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
+			{Name: "vol-3", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
+		},
+	})
+	kl.podManager.SetPods([]*v1.Pod{pod})
+
+	require.NoError(t, kl.actuatedState.SetPod(logger, pod))
+	for _, v := range pod.Spec.Volumes {
+		require.NoError(t, kl.actuatedState.SetPodVolume(logger, pod.UID, v))
+	}
+	require.NoError(t, kl.actuatedState.FlushPod(logger, pod.UID))
+
+	stoppedPodStatus := &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{
+			{
+				ID:       kubecontainer.ContainerID{Type: "test", ID: "c1-id"},
+				Name:     "c1",
+				State:    kubecontainer.ContainerStateExited,
+				ExitCode: 0,
+			},
+		},
+	}
+
+	// Disk write fails during SyncTerminatedPod: all 3 volume removals are batched into 1 checkpoint write attempt,
+	// and SyncTerminatedPod logs and succeeds so secret/configmap unregistration and cgroup cleanup still run.
+	writeErr := errors.New("transient disk failure")
+	diskMgr.setWriteErr(writeErr)
+	writesBefore := diskMgr.createCount.Load()
+	require.NoError(t, kl.SyncTerminatedPod(tCtx, pod, stoppedPodStatus))
+	assert.Equal(t, writesBefore+1, diskMgr.createCount.Load(), "SyncTerminatedPod must batch all 3 volume removals into 1 checkpoint write")
+
+	// Once disk recovers, FlushFailed (invoked by reconciler) persists the removals to disk.
+	diskMgr.setWriteErr(nil)
+	require.NoError(t, kl.actuatedState.FlushFailed(logger))
+
+	restored, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", kuberuntime.KeepOnlyResourceValues)
+	require.NoError(t, err)
+	vols, _ := restored.GetPodVolumes(pod.UID)
+	assert.Empty(t, vols, "FlushFailed must persist volume removals after a failed SyncTerminatedPod flush")
 }

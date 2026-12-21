@@ -123,6 +123,7 @@ func (rc *reconciler) reconstructVolumes(logger klog.Logger) {
 	if (utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) ||
 		utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes)) &&
 		rc.actuatedState != nil {
+		dirtyPods := sets.New[types.UID]()
 		for _, uid := range rc.actuatedState.GetPodUIDs() {
 			vols, _ := rc.actuatedState.GetPodVolumes(uid)
 			for _, vol := range vols {
@@ -142,10 +143,13 @@ func (rc *reconciler) reconstructVolumes(logger klog.Logger) {
 				if !rc.actualStateOfWorld.VolumeExistsWithSpecName(volumetypes.UniquePodName(uid), vol.Name) {
 					if err := rc.actuatedState.RemovePodVolume(logger, uid, vol.Name); err != nil {
 						logger.Error(err, "Failed to remove unmounted volume from actuated state", "podUID", uid, "volumeName", vol.Name)
+					} else {
+						dirtyPods.Insert(uid)
 					}
 				}
 			}
 		}
+		rc.flushActuatedStateForPods(logger, dirtyPods)
 	}
 	logger.V(2).Info("Volume reconstruction finished")
 }

@@ -462,11 +462,16 @@ func (m *kubeGenericRuntimeManager) setActuatedContainerResources(logger klog.Lo
 }
 
 // setActuatedContainer records the whole spec of a container that is being started, so that it can
-// still be looked up after the container is removed from the pod spec.
+// still be looked up after the container is removed from the pod spec. It flushes the pod's
+// actuated state before CreateContainer so the record is durable across kubelet restarts (and
+// coalesces any deferred InitializeActuatedPod and image volume updates into the same write).
 func (m *kubeGenericRuntimeManager) setActuatedContainer(logger klog.Logger, pod *v1.Pod, container *v1.Container, containerType podutil.ContainerType) error {
 	actuated := container.DeepCopy()
 	actuated.Resources = actuatedContainerResources(pod, container)
-	return m.actuatedState.SetContainer(logger, pod.UID, containerType, *actuated)
+	if err := m.actuatedState.SetContainer(logger, pod.UID, containerType, *actuated); err != nil {
+		return err
+	}
+	return m.actuatedState.FlushPod(logger, pod.UID)
 }
 
 func actuatedContainerResources(pod *v1.Pod, container *v1.Container) v1.ResourceRequirements {

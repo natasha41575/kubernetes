@@ -17,7 +17,9 @@ limitations under the License.
 package cache
 
 import (
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -31,6 +33,7 @@ import (
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
+	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/emptydir"
 	volumetesting "k8s.io/kubernetes/pkg/volume/testing"
@@ -1674,4 +1677,98 @@ func TestActualStateOfWorld_ActuatedVolumes_RecordsEffectiveMemoryBackedLimit(t 
 	require.True(t, ok)
 	require.NotNil(t, withinRecorded)
 	require.True(t, smallerLimit.Equal(*withinRecorded), "expected within-limit volume effective limit %s, got %s", smallerLimit.String(), withinRecorded.String())
+}
+
+type failOnceCheckpointManager struct {
+	checkpointmanager.CheckpointManager
+	mu      sync.Mutex
+	failErr error
+}
+
+func (f *failOnceCheckpointManager) CreateCheckpoint(key string, cp checkpointmanager.Checkpoint) error {
+	f.mu.Lock()
+	err := f.failErr
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return f.CheckpointManager.CreateCheckpoint(key, cp)
+}
+
+func (f *failOnceCheckpointManager) setFailErr(err error) {
+	f.mu.Lock()
+	f.failErr = err
+	f.mu.Unlock()
+}
+
+func TestActualStateOfWorld_ActuatedVolumeFlushDurabilityAndRetry(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+	logger, _ := ktesting.NewTestContext(t)
+	stateDir := t.TempDir()
+
+	baseMgr, err := checkpointmanager.NewCheckpointManager(stateDir)
+	require.NoError(t, err)
+	cpMgr := &failOnceCheckpointManager{CheckpointManager: baseMgr}
+	actuatedState, err := state.NewActuatedStateCheckpointWithManager(logger, cpMgr, "actuated_pods_state", nil)
+	require.NoError(t, err)
+
+	volumePluginMgr, plugin := volumetesting.GetTestKubeletVolumePluginMgr(t)
+	asw := NewActualStateOfWorld("mynode", volumePluginMgr, actuatedState)
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: "pod1uid"},
+		Spec: v1.PodSpec{
+			Volumes: []v1.Volume{
+				{
+					Name: "cm-vol",
+					VolumeSource: v1.VolumeSource{
+						ConfigMap: &v1.ConfigMapVolumeSource{
+							LocalObjectReference: v1.LocalObjectReference{Name: "my-cm"},
+						},
+					},
+				},
+			},
+		},
+	}
+	volumeSpec := &volume.Spec{Volume: &pod.Spec.Volumes[0]}
+	generatedVolumeName, err := util.GetUniqueVolumeNameFromSpec(plugin, volumeSpec)
+	require.NoError(t, err)
+	require.NoError(t, asw.MarkVolumeAsAttached(logger, emptyVolumeName, volumeSpec, "", "fake/device/path"))
+
+	podName := util.GetUniquePodName(pod)
+	mounter, err := plugin.NewMounter(volumeSpec, pod)
+	require.NoError(t, err)
+
+	// AddPodToVolume flushes immediately so mounted volume survives kubelet restart.
+	require.NoError(t, asw.MarkVolumeAsMounted(operationexecutor.MarkVolumeOpts{
+		PodName:          podName,
+		PodUID:           pod.UID,
+		VolumeName:       generatedVolumeName,
+		Mounter:          mounter,
+		VolumeSpec:       volumeSpec,
+		VolumeMountState: operationexecutor.VolumeMounted,
+	}))
+	restored, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", nil)
+	require.NoError(t, err)
+	vols, ok := restored.GetPodVolumes(pod.UID)
+	require.True(t, ok, "mounted volume must be persisted on disk immediately by AddPodToVolume")
+	require.Equal(t, []v1.Volume{pod.Spec.Volumes[0]}, vols)
+
+	// Simulate transient disk-layer flush failure during DeletePodFromVolume.
+	cpMgr.setFailErr(errors.New("transient flush error"))
+	require.NoError(t, asw.MarkVolumeAsUnmounted(podName, generatedVolumeName))
+
+	// Disk still has the old entry because flush failed.
+	restored, err = state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", nil)
+	require.NoError(t, err)
+	_, ok = restored.GetPodVolumes(pod.UID)
+	require.True(t, ok)
+
+	// Once disk recovers, FlushFailed retries and persists the removal.
+	cpMgr.setFailErr(nil)
+	require.NoError(t, actuatedState.FlushFailed(logger))
+	restored, err = state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", nil)
+	require.NoError(t, err)
+	_, ok = restored.GetPodVolumes(pod.UID)
+	require.False(t, ok, "FlushFailed must persist previously failed DeletePodFromVolume removal")
 }

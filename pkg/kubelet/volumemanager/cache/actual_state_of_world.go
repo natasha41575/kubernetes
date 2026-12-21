@@ -940,6 +940,8 @@ func (asw *actualStateOfWorld) AddPodToVolume(markVolumeOpts operationexecutor.M
 		}
 		if err := asw.actuatedState.SetPodVolume(logger, podUID, volToRecord); err != nil {
 			logger.Error(err, "Failed to record pod volume in actuated state", "podUID", podUID, "volumeName", volumeSpec.Name())
+		} else if err := asw.actuatedState.FlushPod(logger, podUID); err != nil {
+			logger.Error(err, "Failed to flush pod volume in actuated state", "podUID", podUID, "volumeName", volumeSpec.Name())
 		}
 	}
 
@@ -1047,6 +1049,8 @@ func (asw *actualStateOfWorld) DeletePodFromVolume(
 			logger := klog.TODO()
 			if err := asw.actuatedState.RemovePodVolume(logger, types.UID(podName), string(volumeName)); err != nil {
 				logger.Error(err, "Failed to remove pod volume from actuated state", "podUID", podName, "volumeName", volumeName)
+			} else if err := asw.actuatedState.FlushPod(logger, types.UID(podName)); err != nil {
+				logger.Error(err, "Failed to flush pod volume removal in actuated state", "podUID", podName, "volumeName", volumeName)
 			}
 		}
 		return fmt.Errorf(
@@ -1072,6 +1076,8 @@ func (asw *actualStateOfWorld) DeletePodFromVolume(
 		logger := klog.TODO()
 		if err := asw.actuatedState.RemovePodVolume(logger, podObj.podUID, podObj.volumeSpec.Name()); err != nil {
 			logger.Error(err, "Failed to remove pod volume from actuated state", "podUID", podObj.podUID, "volumeName", podObj.volumeSpec.Name())
+		} else if err := asw.actuatedState.FlushPod(logger, podObj.podUID); err != nil {
+			logger.Error(err, "Failed to flush pod volume removal in actuated state", "podUID", podObj.podUID, "volumeName", podObj.volumeSpec.Name())
 		}
 	}
 

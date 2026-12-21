@@ -66,4 +66,6 @@ func (rc *reconciler) reconcile(ctx context.Context) {
 		// This will start reconciliation of node.status.volumesInUse.
 		rc.updateLastSyncTime()
 	}
+
+	rc.retryFailedActuatedFlush(logger)
 }

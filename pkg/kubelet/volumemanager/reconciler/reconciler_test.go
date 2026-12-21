@@ -49,6 +49,7 @@ import (
 	"k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
+	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/volume"
 	volumetesting "k8s.io/kubernetes/pkg/volume/testing"
@@ -2891,4 +2892,99 @@ func TestMountOrAttachVolumesSkipsRemountForDynamicallyRemovedVolume(t *testing.
 	case <-time.After(time.Second):
 		t.Fatal("expected SetUp to be called when volume remains in allocated pod spec")
 	}
+}
+
+type failingReconcilerCheckpointManager struct {
+	checkpointmanager.CheckpointManager
+	failErr     error
+	createCount int
+}
+
+func (f *failingReconcilerCheckpointManager) CreateCheckpoint(key string, cp checkpointmanager.Checkpoint) error {
+	f.createCount++
+	if f.failErr != nil {
+		return f.failErr
+	}
+	return f.CheckpointManager.CreateCheckpoint(key, cp)
+}
+
+func TestUnmountVolumesActuatedStateFlushBatchingAndRetry(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+	logger, ctx := ktesting.NewTestContext(t)
+	stateDir := t.TempDir()
+
+	baseMgr, err := checkpointmanager.NewCheckpointManager(stateDir)
+	require.NoError(t, err)
+	cpMgr := &failingReconcilerCheckpointManager{CheckpointManager: baseMgr}
+	actuatedState, err := state.NewActuatedStateCheckpointWithManager(logger, cpMgr, "actuated_pods_state", nil)
+	require.NoError(t, err)
+
+	volumePluginMgr, _ := volumetesting.GetTestKubeletVolumePluginMgr(t)
+	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
+	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, actuatedState)
+	kubeClient := createTestClient()
+	oex := operationexecutor.NewOperationExecutor(operationexecutor.NewOperationGenerator(
+		kubeClient,
+		volumePluginMgr,
+		&record.FakeRecorder{},
+		volumetesting.NewBlockVolumePathHandler()))
+	podState := &fakePodState{
+		pods:           map[k8stypes.UID]*v1.Pod{},
+		runtimeRemoved: map[k8stypes.UID]bool{},
+	}
+	rc := NewReconcilerWithPodState(
+		kubeClient,
+		true,
+		reconcilerLoopSleepDuration,
+		waitForAttachTimeout,
+		nodeName,
+		dsw,
+		asw,
+		hasAddedPods,
+		oex,
+		mount.NewFakeMounter(nil),
+		hostutil.NewFakeHostUtil(nil),
+		volumePluginMgr,
+		kubeletPodsDir,
+		actuatedState,
+		podState,
+		podState).(*reconciler)
+
+	podUID := k8stypes.UID("pod-img-retry")
+	imgVol1 := v1.Volume{Name: "img-1", VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: "registry.k8s.io/pause:3.10"}}}
+	imgVol2 := v1.Volume{Name: "img-2", VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: "registry.k8s.io/pause:3.10"}}}
+	podState.runtimeRemoved[podUID] = true
+	require.NoError(t, actuatedState.SetPodVolume(logger, podUID, imgVol1))
+	require.NoError(t, actuatedState.SetPodVolume(logger, podUID, imgVol2))
+	require.NoError(t, actuatedState.FlushPod(logger, podUID))
+
+	// Fail CreateCheckpoint during unmountVolumes: both image volumes are removed in memory with 1 write attempt.
+	cpMgr.createCount = 0
+	cpMgr.failErr = fmt.Errorf("disk write error")
+	rc.unmountVolumes(logger)
+	assert.Equal(t, 1, cpMgr.createCount, "unmountVolumes must batch multiple volume removals into 1 checkpoint write")
+	_, ok := actuatedState.GetPodVolumes(podUID)
+	assert.False(t, ok)
+
+	// Immediate reconcile tick must respect backoff and not hammer the broken disk.
+	rc.reconcile(ctx)
+	assert.Equal(t, 1, cpMgr.createCount, "reconcile must respect backoff after a failed checkpoint flush")
+
+	// Disk still has the volumes before retry.
+	restored, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", nil)
+	require.NoError(t, err)
+	vols, ok := restored.GetPodVolumes(podUID)
+	require.True(t, ok)
+	assert.Len(t, vols, 2)
+
+	// Once backoff expires and disk recovers, reconcile retries via FlushFailed and persists the removals.
+	cpMgr.failErr = nil
+	rc.nextActuatedFlushRetry = time.Now().Add(-time.Second)
+	rc.reconcile(ctx)
+	assert.Equal(t, 2, cpMgr.createCount)
+	restored, err = state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", nil)
+	require.NoError(t, err)
+	_, ok = restored.GetPodVolumes(podUID)
+	assert.False(t, ok, "reconcile must retry and persist previously failed unmountVolumes flush")
 }

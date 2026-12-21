@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
+	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/kubernetes/pkg/volume"
 	volumetesting "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util"
@@ -529,4 +531,45 @@ func TestReconstructVolume_ActuatedState(t *testing.T) {
 	// stale-vol is removed because it is not on disk, whereas cm-vol (reconstructed),
 	// hostpath-vol and image-vol (no per-pod volume dir), and failed-vol (still on disk in volumesFailedReconstruction) are kept.
 	require.Equal(t, []v1.Volume{actuatedVol, hostPathVol, imageVol, failedVol}, vols)
+}
+
+func TestReconstructVolumes_ActuatedStateFlushRetry(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+	logger, ctx := ktesting.NewTestContext(t)
+	tmpKubeletDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(tmpKubeletDir, "pods"), 0755))
+	stateDir := t.TempDir()
+
+	baseMgr, err := checkpointmanager.NewCheckpointManager(stateDir)
+	require.NoError(t, err)
+	cpMgr := &failingReconcilerCheckpointManager{CheckpointManager: baseMgr}
+	actuatedState, err := state.NewActuatedStateCheckpointWithManager(logger, cpMgr, "actuated_pods_state", nil)
+	require.NoError(t, err)
+
+	rc, _ := getReconciler(tmpKubeletDir, t, nil, nil)
+	rcInstance := rc.(*reconciler)
+	rcInstance.actuatedState = actuatedState
+
+	podUID := v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-reconstruct-retry"}}.UID
+	stale1 := v1.Volume{Name: "stale-1", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}}
+	stale2 := v1.Volume{Name: "stale-2", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}}
+	require.NoError(t, actuatedState.SetPodVolume(logger, podUID, stale1))
+	require.NoError(t, actuatedState.SetPodVolume(logger, podUID, stale2))
+	require.NoError(t, actuatedState.FlushPod(logger, podUID))
+
+	// Fail CreateCheckpoint during reconstructVolumes: both stale volumes are batched into 1 write attempt.
+	cpMgr.createCount = 0
+	cpMgr.failErr = fmt.Errorf("disk write error")
+	rcInstance.reconstructVolumes(logger)
+	require.Equal(t, 1, cpMgr.createCount, "reconstructVolumes must batch stale volume removals into 1 checkpoint write")
+
+	// Once backoff expires and disk recovers, reconcile retries via FlushFailed and persists the removals.
+	cpMgr.failErr = nil
+	rcInstance.nextActuatedFlushRetry = time.Now().Add(-time.Second)
+	rcInstance.reconcile(ctx)
+	require.Equal(t, 2, cpMgr.createCount)
+	restored, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", nil)
+	require.NoError(t, err)
+	_, ok := restored.GetPodVolumes(podUID)
+	require.False(t, ok, "reconcile must retry and persist failed reconstructVolumes flush")
 }

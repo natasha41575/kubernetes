@@ -62,6 +62,13 @@ type writer interface {
 	RemovePod(logger klog.Logger, podUID types.UID) error
 	// RemoveOrphanedPods removes the stored state for any pods not included in the set of remaining pods.
 	RemoveOrphanedPods(remainingPods sets.Set[types.UID])
+	// FlushPod persists pending deferred mutations for podUID to durable storage. It is a no-op
+	// when writes are not deferred or podUID has no unpersisted mutations, avoiding cross-pod
+	// disk writes and error propagation from unrelated pods.
+	FlushPod(logger klog.Logger, podUID types.UID) error
+	// FlushFailed retries persisting deferred mutations whose earlier FlushPod failed.
+	// It is a no-op when no flush has failed, so healthy in-flight pods are never flushed early.
+	FlushFailed(logger klog.Logger) error
 }
 
 // State interface provides methods for tracking and setting pod resources

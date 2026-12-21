@@ -17,11 +17,15 @@ limitations under the License.
 package kuberuntime
 
 import (
+	"errors"
 	goruntime "runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	v1 "k8s.io/api/core/v1"
@@ -36,7 +40,10 @@ import (
 	"k8s.io/ktesting"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
+	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
+	cmtesting "k8s.io/kubernetes/pkg/kubelet/cm/testing"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
@@ -626,4 +633,164 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 	gateOffMounts, found := m.actuatedState.GetContainerVolumeMounts(gateOffV1Pod.UID, "running-v1")
 	require.True(t, found)
 	assert.Empty(t, gateOffMounts, "gate-off InitializeActuatedPod must leave V1 container records resource-only")
+}
+
+type countingCheckpointManager struct {
+	checkpointmanager.CheckpointManager
+	mu          sync.Mutex
+	writeErr    error
+	createCount atomic.Int32
+}
+
+func (c *countingCheckpointManager) CreateCheckpoint(key string, cp checkpointmanager.Checkpoint) error {
+	c.createCount.Add(1)
+	c.mu.Lock()
+	err := c.writeErr
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return c.CheckpointManager.CreateCheckpoint(key, cp)
+}
+
+func (c *countingCheckpointManager) setWriteErr(err error) {
+	c.mu.Lock()
+	c.writeErr = err
+	c.mu.Unlock()
+}
+
+func TestActuatedState_DurabilityBoundariesAndResizeBatching(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
+	stateDir := t.TempDir()
+
+	baseMgr, err := checkpointmanager.NewCheckpointManager(stateDir)
+	require.NoError(t, err)
+	countingMgr := &countingCheckpointManager{CheckpointManager: baseMgr}
+	actuatedState, err := state.NewActuatedStateCheckpointWithManager(logger, countingMgr, "actuated_pods_state", KeepOnlyResourceValues)
+	require.NoError(t, err)
+
+	fakeRuntime, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	m.actuatedState = actuatedState
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "pod-durability", Name: "pod-durability", Namespace: "default"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{
+					Name:  "c1",
+					Image: "busybox:latest",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m"), v1.ResourceMemory: resource.MustParse("128Mi")},
+						Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("200m"), v1.ResourceMemory: resource.MustParse("256Mi")},
+					},
+				},
+			},
+		},
+	}
+
+	// 1. UpdateActuatedPodLevelResources writes to disk immediately before WaitForAttachAndMount (write 1 of 2).
+	require.NoError(t, m.UpdateActuatedPodLevelResources(logger, pod))
+	assert.Equal(t, int32(1), countingMgr.createCount.Load(), "UpdateActuatedPodLevelResources must write checkpoint immediately")
+	restored, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", KeepOnlyResourceValues)
+	require.NoError(t, err)
+	_, ok := restored.GetPodLevelResources(pod.UID)
+	require.True(t, ok, "pod-level resources must survive kubelet restart immediately after UpdateActuatedPodLevelResources")
+
+	// 2. InitializeActuatedPod defers its checkpoint write (0 extra checkpoint writes).
+	m.InitializeActuatedPod(logger, pod, nil)
+	assert.Equal(t, int32(1), countingMgr.createCount.Load(), "InitializeActuatedPod must defer disk write until startContainer or SyncPod exit")
+
+	// 3. startContainer writes setActuatedContainer (coalescing InitializeActuatedPod) BEFORE CreateContainer,
+	//    and aborts container creation if the checkpoint write fails.
+	writeErr := errors.New("checkpoint write failed")
+	countingMgr.setWriteErr(writeErr)
+	backOff := flowcontrol.NewBackOff(time.Second, time.Minute)
+	syncRes := m.SyncPod(tCtx, pod, &kubecontainer.PodStatus{}, nil, backOff, false)
+	require.ErrorIs(t, syncRes.Error(), ErrCreateContainerConfig, "startContainer must fail before CreateContainer when checkpoint write fails")
+	assert.Empty(t, fakeRuntime.Containers, "CreateContainer must not be called if actuated state checkpoint write fails")
+
+	// Once disk recovers, startContainer persists InitializeActuatedPod + container spec in 1 write before CreateContainer.
+	countingMgr.setWriteErr(nil)
+	writesBeforeStart := countingMgr.createCount.Load()
+	syncRes = m.SyncPod(tCtx, pod, &kubecontainer.PodStatus{}, nil, backOff, false)
+	require.NoError(t, syncRes.Error())
+	assert.Equal(t, writesBeforeStart+1, countingMgr.createCount.Load(), "single-container start must write checkpoint once before CreateContainer")
+	restored, err = state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", KeepOnlyResourceValues)
+	require.NoError(t, err)
+	gotCtr, ok := restored.GetContainer(pod.UID, "c1", podutil.Containers)
+	require.True(t, ok, "started container must be durable on disk after startContainer")
+	assert.Equal(t, "busybox:latest", gotCtr.Image)
+
+	// 4. doPodResizeAction batches pod-level and container-level updates into 1 real checkpoint write
+	//    (down from 2), and surfaces write errors on resizeResult. Linux-only because cm.ResourceConfigForPod
+	//    returns nil on non-Linux platforms.
+	if goruntime.GOOS != "linux" {
+		return
+	}
+	pods, err := m.GetPods(tCtx, true)
+	require.NoError(t, err)
+	require.Len(t, pods, 1)
+	podStatus, err := m.GetPodStatus(tCtx, pods[0])
+	require.NoError(t, err)
+	require.Len(t, podStatus.ContainerStatuses, 1)
+
+	mockCM := cmtesting.NewMockContainerManager(t)
+	mockCM.EXPECT().PodHasExclusiveCPUs(logger, mock.Anything).Return(false).Maybe()
+	mockCM.EXPECT().ContainerHasExclusiveCPUs(logger, mock.Anything, mock.Anything).Return(false).Maybe()
+	mockPCM := cmtesting.NewMockPodContainerManager(t)
+	mockCM.EXPECT().NewPodContainerManager().Return(mockPCM).Maybe()
+	mem256 := resource.MustParse("256Mi")
+	mockPCM.EXPECT().GetPodCgroupConfig(mock.Anything, v1.ResourceMemory).Return(&cm.ResourceConfig{
+		Memory: ptr.To(mem256.Value()),
+	}, nil).Maybe()
+	mockPCM.EXPECT().GetPodCgroupConfig(mock.Anything, v1.ResourceCPU).Return(&cm.ResourceConfig{
+		CPUShares: ptr.To(cm.MilliCPUToShares(100)),
+		CPUQuota:  ptr.To(cm.MilliCPUToQuota(200, cm.QuotaPeriod)),
+	}, nil).Maybe()
+	mockPCM.EXPECT().GetPodCgroupMemoryUsage(mock.Anything).Return(0, nil).Maybe()
+	mockPCM.EXPECT().SetPodCgroupConfig(logger, mock.Anything, mock.Anything).Return(nil).Maybe()
+	m.containerManager = mockCM
+
+	resizedPod := pod.DeepCopy()
+	resizedPod.Spec.Containers[0].Resources.Limits[v1.ResourceMemory] = resource.MustParse("512Mi")
+	resizedPod.Spec.Containers[0].Resources.Requests[v1.ResourceMemory] = resource.MustParse("256Mi")
+
+	mem512 := resource.MustParse("512Mi")
+	changes := podActions{
+		SandboxID:                  podStatus.SandboxStatuses[0].Id,
+		PodCgroupResourcesToUpdate: sets.New(v1.ResourceMemory),
+		ContainersToUpdate: map[v1.ResourceName][]containerToUpdateInfo{
+			v1.ResourceMemory: {
+				{
+					container:                 &resizedPod.Spec.Containers[0],
+					containerType:             podutil.Containers,
+					kubeContainerID:           podStatus.ContainerStatuses[0].ID,
+					currentContainerResources: &resourceRequirements{memoryLimit: mem256.Value()},
+					desiredContainerResources: resourceRequirements{memoryLimit: mem512.Value()},
+				},
+			},
+		},
+	}
+
+	writesBeforeResize := countingMgr.createCount.Load()
+	res := m.doPodResizeAction(tCtx, resizedPod, podStatus, changes)
+	require.NoError(t, res.Error)
+	assert.Equal(t, writesBeforeResize+1, countingMgr.createCount.Load(), "doPodResizeAction must coalesce pod and container resize updates into 1 checkpoint write")
+
+	restored, err = state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", KeepOnlyResourceValues)
+	require.NoError(t, err)
+	gotRes, ok := restored.GetContainerResources(pod.UID, "c1")
+	require.True(t, ok)
+	assert.True(t, gotRes.Limits.Memory().Equal(resource.MustParse("512Mi")), "resized container memory limit must be durable on disk")
+
+	// If the checkpoint write fails during doPodResizeAction, resizeResult must fail.
+	resizedPod2 := resizedPod.DeepCopy()
+	resizedPod2.Spec.Containers[0].Resources.Limits[v1.ResourceMemory] = resource.MustParse("640Mi")
+	changes.ContainersToUpdate[v1.ResourceMemory][0].container = &resizedPod2.Spec.Containers[0]
+	countingMgr.setWriteErr(writeErr)
+	resErr := m.doPodResizeAction(tCtx, resizedPod2, podStatus, changes)
+	require.ErrorIs(t, resErr.Error, kubecontainer.ErrResizePodInPlace)
+	assert.Contains(t, resErr.Message, writeErr.Error())
 }

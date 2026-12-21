@@ -1367,6 +1367,18 @@ func (m *kubeGenericRuntimeManager) doPodResizeAction(ctx context.Context, pod *
 	// Always update the pod status once. Even if there was a resize error, the resize may have been
 	// partially actuated.
 	defer m.runtimeHelper.RequestPodReinspect(pod.UID)
+	// Flush all actuated state updates from this resize (pod cgroup, containers, swap, emptyDir
+	// volumes) in a single checkpoint write before returning (and before any RestartContainer
+	// recreation or subsequent container starts).
+	defer func() {
+		if err := m.actuatedState.FlushPod(logger, pod.UID); err != nil {
+			logger.Error(err, "Failed to flush actuated pod state checkpoint after resize", "pod", klog.KObj(pod), "podUID", pod.UID)
+			if resizeResult.Error == nil {
+				success = false
+				resizeResult.Fail(kubecontainer.ErrResizePodInPlace, err.Error())
+			}
+		}
+	}()
 
 	// 1. Volume Downsize
 	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes) {
@@ -3164,7 +3176,13 @@ func (m *kubeGenericRuntimeManager) ListPodSandboxMetrics(ctx context.Context) (
 }
 
 func (m *kubeGenericRuntimeManager) UpdateActuatedPodLevelResources(logger klog.Logger, actuatedPod *v1.Pod) error {
-	return m.actuatedState.SetPodLevelResources(logger, actuatedPod.UID, actuatedPodLevelResources(actuatedPod))
+	if err := m.actuatedState.SetPodLevelResources(logger, actuatedPod.UID, actuatedPodLevelResources(actuatedPod)); err != nil {
+		return err
+	}
+	// Persist immediately before WaitForAttachAndMount (which can block up to 2 minutes) because
+	// once the pod cgroup exists on disk, UpdateActuatedPodLevelResources will not re-run after
+	// a kubelet restart.
+	return m.actuatedState.FlushPod(logger, actuatedPod.UID)
 }
 
 // isPodResizeInProgress checks whether the actuated resizable resources differ from
